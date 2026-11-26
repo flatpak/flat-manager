@@ -349,10 +349,13 @@ pub async fn missing_objects(
     Ok(HttpResponse::Ok().json(MissingObjectsResponse { missing }))
 }
 
+fn prefixes_are_global(prefixes: &[String]) -> bool {
+    prefixes.is_empty() || prefixes.iter().any(|prefix| prefix.is_empty())
+}
+
 fn token_has_global_prefix_access(req: &HttpRequest) -> bool {
-    req.get_claims().is_some_and(|claims| {
-        claims.prefixes.is_empty() || claims.prefixes.iter().any(|prefix| prefix.is_empty())
-    })
+    req.get_claims()
+        .is_some_and(|claims| prefixes_are_global(&claims.prefixes))
 }
 
 fn app_id_for_ref_arch<'a>(ref_name: &'a str, arch: &str) -> Option<&'a str> {
@@ -526,6 +529,7 @@ pub fn prefix_is_subset(
     claimed_prefixes: &[String],
 ) -> bool {
     match maybe_subset_prefix {
+        Some(subset_prefix) if subset_prefix.is_empty() => prefixes_are_global(claimed_prefixes),
         Some(subset_prefix) => subset_prefix
             .iter()
             .all(|s| tokens::id_matches_one_prefix(s, claimed_prefixes)),
@@ -985,6 +989,16 @@ mod tests {
             ),
             "runtime/org.example.App.Locale/x86_64/stable/extra",
         );
+    }
+
+    #[test]
+    fn empty_prefix_subset_requires_global_parent() {
+        let app = vec!["org.example.App".to_string()];
+
+        assert!(!prefix_is_subset(&Some(Vec::new()), &app));
+        assert!(prefix_is_subset(&Some(Vec::new()), &[]));
+        assert!(prefix_is_subset(&Some(Vec::new()), &["".to_string()]));
+        assert!(prefix_is_subset(&Some(app.clone()), &app));
     }
 
     #[test]
