@@ -239,6 +239,25 @@ impl Db {
                 }
             }
 
+            if let Some(app) = &current_build.app_id {
+                let newer_build = schema::builds::table
+                    .filter(schema::builds::app_id.eq(app))
+                    .filter(schema::builds::repo.eq(&current_build.repo))
+                    .filter(schema::builds::id.gt(build_id))
+                    .filter(schema::builds::published_state.eq_any([
+                        PublishedState::Publishing.to_db().0,
+                        PublishedState::Published.to_db().0,
+                    ]))
+                    .select(schema::builds::id)
+                    .first::<i32>(conn)
+                    .optional()?;
+                if let Some(newer_build) = newer_build {
+                    return Err(ApiError::BadRequest(format!(
+                        "Newer build {newer_build} is already published"
+                    )));
+                }
+            }
+
             let (val, reason) = PublishedState::to_db(&PublishedState::Publishing);
             let job = diesel::insert_into(schema::jobs::table)
                 .values(NewJob {
