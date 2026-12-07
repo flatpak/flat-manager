@@ -326,8 +326,20 @@ impl Db {
         new_status: CheckStatus,
         new_results: Option<String>,
     ) -> Result<(), ApiError> {
-        self.run(move |conn| {
+        self.run_in_transaction(move |conn| {
             use schema::checks::dsl;
+            let current = dsl::checks
+                .filter(dsl::job_id.eq(job))
+                .for_update()
+                .get_result::<Check>(conn)?;
+            let finished = CheckStatus::from_db(current.status, current.status_reason)
+                .is_some_and(|status| status.is_finished());
+            if finished && !new_status.is_finished() {
+                return Err(ApiError::BadRequest(
+                    "Check has already finished".to_string(),
+                ));
+            }
+
             let (status, status_reason) = new_status.to_db();
 
             diesel::update(dsl::checks)

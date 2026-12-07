@@ -184,8 +184,7 @@ pub fn update_build_status_after_check(
 
         let repo_state = RepoState::from_db(build.repo_state, &build.repo_state_reason);
 
-        if matches!(repo_state, RepoState::Failed(_)) {
-            /* If the build has already failed, don't change its status */
+        if !matches!(repo_state, RepoState::Validating) {
             return Ok(());
         }
 
