@@ -7,7 +7,6 @@ use diesel::result::Error as DieselError;
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Mutex, Semaphore};
@@ -141,7 +140,6 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct WebhookQueue {
     tx: mpsc::UnboundedSender<i64>,
     stop: Arc<watch::Sender<bool>>,
-    stopping: Arc<AtomicBool>,
     dispatcher: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -153,7 +151,6 @@ impl WebhookQueue {
     }
 
     pub async fn shutdown(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
         let _ = self.stop.send(true);
         let handle = self.dispatcher.lock().await.take();
         if let Some(handle) = handle {
@@ -198,7 +195,7 @@ struct WebhookSender {
     semaphore: Semaphore,
     pool: Pool,
     metrics: Arc<Metrics>,
-    stopping: Arc<AtomicBool>,
+    stop: watch::Receiver<bool>,
 }
 
 fn sign(key: &hmac::Key, body: &[u8]) -> String {
@@ -242,7 +239,7 @@ impl WebhookSender {
         timeout: Duration,
         pool: Pool,
         metrics: Arc<Metrics>,
-        stopping: Arc<AtomicBool>,
+        stop: watch::Receiver<bool>,
     ) -> Self {
         let client = reqwest::Client::builder()
             .user_agent(concat!("flat-manager/", env!("CARGO_PKG_VERSION")))
@@ -259,7 +256,7 @@ impl WebhookSender {
             semaphore: Semaphore::new(concurrency),
             pool,
             metrics,
-            stopping,
+            stop,
         }
     }
 
@@ -344,9 +341,10 @@ impl WebhookSender {
 
     async fn deliver(&self, delivery_id: i64) {
         let started = tokio::time::Instant::now();
+        let mut stop = self.stop.clone();
 
         for attempt_number in 1..=MAX_ATTEMPTS {
-            if self.stopping.load(Ordering::Relaxed) {
+            if *stop.borrow() {
                 info!("Webhook delivery {delivery_id}: Shutdown, resumes at startup");
                 return;
             }
@@ -369,7 +367,7 @@ impl WebhookSender {
                 error!("Webhook delivery {delivery_id}: {attempt} on attempt {attempt_number}, not retrying");
                 return;
             }
-            if self.stopping.load(Ordering::Relaxed) {
+            if *stop.borrow() {
                 info!("Webhook delivery {delivery_id}: Recorded {attempt}, stopping for shutdown");
                 return;
             }
@@ -384,7 +382,13 @@ impl WebhookSender {
                 "Webhook delivery {delivery_id}: {attempt} on attempt {attempt_number}, retrying in {}s",
                 delay.as_secs()
             );
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = stop.wait_for(|stopping| *stopping) => {
+                    info!("Webhook delivery {delivery_id}: Shutdown, resumes at startup");
+                    return;
+                }
+            }
         }
     }
 }
@@ -394,7 +398,7 @@ pub fn start_webhook_sender(
     pool: &Pool,
     metrics: &Arc<Metrics>,
 ) -> Option<WebhookQueue> {
-    let stopping = Arc::new(AtomicBool::new(false));
+    let (stop, mut stop_rx) = watch::channel(false);
     let sender = Arc::new(WebhookSender::new(
         config.webhook_url.clone()?,
         config.webhook_hmac_key.as_deref()?,
@@ -402,10 +406,9 @@ pub fn start_webhook_sender(
         Duration::from_secs(config.webhook_timeout_secs),
         pool.clone(),
         metrics.clone(),
-        stopping.clone(),
+        stop_rx.clone(),
     ));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let (stop, mut stop_rx) = watch::channel(false);
 
     let dispatcher = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
@@ -439,7 +442,6 @@ pub fn start_webhook_sender(
     let queue = WebhookQueue {
         tx,
         stop: Arc::new(stop),
-        stopping,
         dispatcher: Arc::new(Mutex::new(Some(dispatcher))),
     };
     let resume_pool = pool.clone();
@@ -974,7 +976,7 @@ mod tests {
             Duration::from_secs(5),
             Pool::builder().build_unchecked(manager),
             Arc::new(Metrics::new()),
-            Arc::new(AtomicBool::new(false)),
+            watch::channel(false).1,
         )
     }
 
