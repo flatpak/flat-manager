@@ -260,15 +260,21 @@ impl WebhookSender {
         }
     }
 
-    async fn payload_bytes(&self, delivery_id: i64) -> Option<(String, Bytes)> {
+    async fn payload_bytes(&self, delivery_id: i64) -> Result<Option<(String, Bytes)>, String> {
         let pool = self.pool.clone();
         let loaded = run_blocking(&pool, move |conn| {
-            let row = webhook_deliveries::table
+            let Some(row) = webhook_deliveries::table
                 .find(delivery_id)
                 .select(WebhookDelivery::as_select())
-                .first::<WebhookDelivery>(conn)?;
-            let mut payload = serde_json::from_value::<JobFinishedPayload>(row.payload)
-                .map_err(|e| DieselError::DeserializationError(Box::new(e)))?;
+                .first::<WebhookDelivery>(conn)
+                .optional()?
+            else {
+                return Ok(Err("Not found".to_string()));
+            };
+            let mut payload = match serde_json::from_value::<JobFinishedPayload>(row.payload) {
+                Ok(payload) => payload,
+                Err(e) => return Ok(Err(e.to_string())),
+            };
             payload.restamp();
             let stored = serde_json::to_value(&payload)
                 .map_err(|e| DieselError::SerializationError(Box::new(e)))?;
@@ -277,14 +283,14 @@ impl WebhookSender {
                 .execute(conn)?;
             let body = serde_json::to_vec(&payload)
                 .map_err(|e| DieselError::SerializationError(Box::new(e)))?;
-            Ok((row.event_type, body))
+            Ok(Ok((row.event_type, body)))
         })
-        .await;
+        .await?;
         match loaded {
-            Ok((event_type, body)) => Some((event_type, Bytes::from(body))),
+            Ok((event_type, body)) => Ok(Some((event_type, Bytes::from(body)))),
             Err(e) => {
                 error!("Webhook delivery {delivery_id}: Failed to load: {e}");
-                None
+                Ok(None)
             }
         }
     }
@@ -348,13 +354,16 @@ impl WebhookSender {
                 info!("Webhook delivery {delivery_id}: Shutdown, resumes at startup");
                 return;
             }
-            let Some((event_type, body)) = self.payload_bytes(delivery_id).await else {
-                return;
+            let attempt = match self.payload_bytes(delivery_id).await {
+                Ok(Some((event_type, body))) => {
+                    let signature = sign(&self.key, &body);
+                    let attempt = self.send(delivery_id, &event_type, &body, &signature).await;
+                    self.record(delivery_id, &attempt).await;
+                    attempt
+                }
+                Ok(None) => return,
+                Err(e) => Attempt::Failed(format!("Failed to load: {e}")),
             };
-            let signature = sign(&self.key, &body);
-
-            let attempt = self.send(delivery_id, &event_type, &body, &signature).await;
-            self.record(delivery_id, &attempt).await;
 
             if attempt.is_success() {
                 info!("Webhook delivery {delivery_id}: {attempt} on attempt {attempt_number}");
