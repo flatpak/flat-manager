@@ -8,6 +8,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::clone::Clone;
 use std::fs;
+use std::io;
 use std::path;
 
 use crate::config::Config;
@@ -750,6 +751,7 @@ pub async fn purge(
             params.id,
             match res {
                 Ok(()) => None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => Some(e.to_string()),
             },
         )
