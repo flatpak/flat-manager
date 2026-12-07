@@ -139,10 +139,10 @@ impl JobInstance for CheckJobInstance {
                 );
             }
 
-            update_build_status_after_check(self.build_id, conn)?;
-
             Ok(())
         })?;
+
+        update_build_status_after_check(self.build_id, conn)?;
 
         Ok(json!({}))
     }
