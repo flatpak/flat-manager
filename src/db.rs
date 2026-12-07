@@ -240,6 +240,12 @@ impl Db {
             }
 
             if let Some(app) = &current_build.app_id {
+                diesel::sql_query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind::<diesel::sql_types::Text, _>(format!(
+                        "publish:{}:{app}",
+                        current_build.repo
+                    ))
+                    .execute(conn)?;
                 let newer_build = schema::builds::table
                     .filter(schema::builds::app_id.eq(app))
                     .filter(schema::builds::repo.eq(&current_build.repo))
