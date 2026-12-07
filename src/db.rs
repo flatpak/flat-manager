@@ -96,6 +96,7 @@ impl Db {
         self.run_in_transaction(move |conn| {
             let current_build = schema::builds::table
                 .filter(schema::builds::id.eq(build_id))
+                .for_update()
                 .get_result::<Build>(conn)?;
             let current_repo_state =
                 RepoState::from_db(current_build.repo_state, &current_build.repo_state_reason);
@@ -165,6 +166,7 @@ impl Db {
         self.run_in_transaction(move |conn| {
             let current_build = schema::builds::table
                 .filter(schema::builds::id.eq(build_id))
+                .for_update()
                 .get_result::<Build>(conn)?;
             let current_published_state = PublishedState::from_db(
                 current_build.published_state,
@@ -432,7 +434,10 @@ impl Db {
     pub async fn init_purge(&self, build_id: i32) -> Result<(), ApiError> {
         self.run_in_transaction(move |conn| {
             use schema::builds::dsl::*;
-            let current_build = builds.filter(id.eq(build_id)).get_result::<Build>(conn)?;
+            let current_build = builds
+                .filter(id.eq(build_id))
+                .for_update()
+                .get_result::<Build>(conn)?;
             let current_repo_state =
                 RepoState::from_db(current_build.repo_state, &current_build.repo_state_reason);
             let current_published_state = PublishedState::from_db(
