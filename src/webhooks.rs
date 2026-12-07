@@ -331,6 +331,11 @@ impl WebhookSender {
         };
         let recorded = run_blocking(&self.pool, move |conn| {
             diesel::update(webhook_deliveries::table.find(delivery_id))
+                .filter(
+                    webhook_deliveries::response_status
+                        .is_null()
+                        .or(webhook_deliveries::response_status.not_between(200, 299)),
+                )
                 .set((
                     webhook_deliveries::attempts.eq(webhook_deliveries::attempts + 1),
                     webhook_deliveries::last_attempt_at.eq(diesel::dsl::now),
