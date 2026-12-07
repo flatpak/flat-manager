@@ -16,13 +16,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::metrics::{kind_label, repo_label, JobLabels, Metrics};
 use crate::models::{
-    Job, JobDependency, JobKind, JobStatus, NewJob, PublishedState, RepoState, UpdateRepoJob,
+    Check, CheckStatus, Job, JobDependency, JobKind, JobStatus, NewJob, PublishedState, RepoState,
+    UpdateRepoJob,
 };
 use crate::schema;
 use crate::schema::*;
 use crate::webhooks::WebhookQueue;
 use crate::{Config, Pool};
 
+use super::check_job::update_build_status_after_check;
 use super::job_executor::{start_executor, JobExecutor, ProcessOneJob, StopJobs};
 use crate::deltas::DeltaGenerator;
 
@@ -299,6 +301,26 @@ pub fn cleanup_started_jobs(pool: &Pool) -> Result<(), diesel::result::Error> {
     };
     {
         use schema::jobs::dsl::*;
+        let started_checks = jobs
+            .filter(status.eq(JobStatus::Started as i16))
+            .filter(kind.eq(JobKind::Check.to_db()))
+            .get_results::<Job>(&mut conn)?;
+        for job in started_checks {
+            let check = checks::table
+                .filter(checks::job_id.eq(job.id))
+                .get_result::<Check>(&mut conn)?;
+            if check.status == CheckStatus::Pending.to_db().0 {
+                info!("Requeueing check job {} at startup", job.id);
+                diesel::update(jobs.find(job.id))
+                    .set(status.eq(JobStatus::New as i16))
+                    .execute(&mut conn)?;
+            } else if let Err(e) = update_build_status_after_check(check.build_id, &mut conn) {
+                error!(
+                    "Failed to update build {} after check job {}: {e}",
+                    check.build_id, job.id
+                );
+            }
+        }
         let updated = diesel::update(jobs)
             .filter(status.eq(JobStatus::Started as i16))
             .set((status.eq(JobStatus::Broken as i16),))
