@@ -50,6 +50,8 @@ enum Command {
     Create(CreateArgs),
     #[command(about = "Push to repo manager")]
     Push(PushArgs),
+    #[command(about = "Generate from-empty static deltas")]
+    GenerateStaticDeltas(GenerateStaticDeltasArgs),
     #[command(about = "Commit build")]
     Commit(CommitArgs),
     #[command(about = "Publish build")]
@@ -71,6 +73,7 @@ impl Command {
         match self {
             Command::Create(_) => "create",
             Command::Push(_) => "push",
+            Command::GenerateStaticDeltas(_) => "generate-static-deltas",
             Command::Commit(_) => "commit",
             Command::Publish(_) => "publish",
             Command::Purge(_) => "purge",
@@ -133,6 +136,8 @@ struct PushArgs {
         help = "Don't upload deltas matching this glob"
     )]
     ignore_delta: Vec<String>,
+    #[arg(long, help = "Generate from-empty static deltas before uploading")]
+    generate_static_deltas: bool,
     #[arg(
         long,
         help = "Upload all objects unconditionally, ignoring what the remote already has"
@@ -168,6 +173,20 @@ struct PushArgs {
         help = "Set URL of the build log for each uploaded ref"
     )]
     build_log_url: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct GenerateStaticDeltasArgs {
+    #[arg(value_name = "repo_path", help = "Local repository")]
+    repo_path: String,
+    #[arg(value_name = "branches", help = "Branches to process")]
+    branches: Vec<String>,
+    #[arg(
+        long = "ignore-delta",
+        value_name = "IGNORE_DELTA",
+        help = "Don't generate deltas matching this glob"
+    )]
+    ignore_delta: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -412,6 +431,7 @@ async fn run(
             )),
         ),
         Command::Push(args) => ("push", client.push_build(&args).await),
+        Command::GenerateStaticDeltas(_) => unreachable!(),
     }
 }
 
@@ -459,20 +479,30 @@ async fn main() {
         command => command,
     };
 
-    let default_cmd_name = command.name();
-    let token = resolve_token(&token, token_file.as_ref());
     let output_path = output;
+    let default_cmd_name = command.name();
 
-    let (cmd_name, result) = match token {
-        Ok(token) => {
-            if let Err(e) = check_token_expiry(&token) {
-                eprintln!("{e}");
-                process::exit(1);
+    let (cmd_name, result) = match command {
+        Command::GenerateStaticDeltas(args) => (
+            default_cmd_name,
+            client::generate_static_deltas(&args)
+                .await
+                .map(|_| Value::Null),
+        ),
+        command => {
+            let token = resolve_token(&token, token_file.as_ref());
+            match token {
+                Ok(token) => {
+                    if let Err(e) = check_token_expiry(&token) {
+                        eprintln!("{e}");
+                        process::exit(1);
+                    }
+                    let client = ApiClient::new(token);
+                    run(command, &client, print_output).await
+                }
+                Err(err) => (default_cmd_name, Err(err)),
             }
-            let client = ApiClient::new(token);
-            run(command, &client, print_output).await
         }
-        Err(err) => (default_cmd_name, Err(err)),
     };
 
     let (output, exit_code) = match result {
