@@ -139,8 +139,9 @@ impl ClientError {
             ClientError::Reqwest {
                 is_connect,
                 is_timeout,
+                is_connection_reset,
                 ..
-            } => *is_connect || *is_timeout,
+            } => *is_connect || *is_timeout || *is_connection_reset,
             ClientError::IncompleteUpload { .. } => true,
             _ => false,
         }
