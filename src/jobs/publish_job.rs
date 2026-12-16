@@ -73,13 +73,20 @@ impl PublishJobInstance {
 
             do_command(hook)?;
 
+            let deltas = ostree::list_deltas(&build_repo_path);
             for (ref_name, new_commit) in ostree::list_ref_commits(&build_repo_path)? {
-                if let Some(old_commit) = old_commits.get(&ref_name).filter(|c| **c != new_commit) {
-                    if let Err(e) = ostree::rekey_delta(&build_repo_path, old_commit, &new_commit) {
+                let Some(old_commit) = old_commits.get(&ref_name).filter(|c| **c != new_commit)
+                else {
+                    continue;
+                };
+                for delta in deltas.iter().filter(|d| d.to == *old_commit) {
+                    if let Err(e) =
+                        ostree::rekey_delta(&build_repo_path, &build_repo_path, delta, &new_commit)
+                    {
                         job_log_and_info!(
                             self.job_id,
                             conn,
-                            &format!("Failed to re-key delta for {ref_name}: {e}"),
+                            &format!("Failed to re-key delta {delta} for {ref_name}: {e}"),
                         );
                     }
                 }

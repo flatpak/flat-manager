@@ -158,10 +158,14 @@ fn write_part(
     ]))
 }
 
-pub fn rekey_delta(repo_path: &Path, from: &str, to: &str) -> Result<(), OstreeError> {
-    let src_delta = Delta::new(None, from);
-    let dst_delta = Delta::new(None, to);
-    let src_path = src_delta.delta_path(repo_path)?;
+pub fn rekey_delta(
+    src_repo: &Path,
+    dst_repo: &Path,
+    delta: &Delta,
+    to: &str,
+) -> Result<(), OstreeError> {
+    let dst_delta = Delta::new(delta.from.as_deref(), to);
+    let src_path = delta.delta_path(src_repo)?;
     let Some(superblock) = load_superblock(&src_path)? else {
         return Ok(());
     };
@@ -170,17 +174,21 @@ pub fn rekey_delta(repo_path: &Path, from: &str, to: &str) -> Result<(), OstreeE
         let name = delta.to_name()?;
         Ok(format!("deltas/{}/{}/commitmeta", &name[..2], &name[2..]))
     };
-    let repo = open_repo(repo_path)?;
+    let repo = open_repo(dst_repo)?;
     let commit = repo
         .load_variant(ObjectType::Commit, to)
         .map_err(|e| OstreeError::NoSuchCommit(format!("{to}: {e}")))?;
     let metadata = glib::VariantDict::new(Some(&superblock.child_value(0)));
 
     let (parts, fallbacks) = delta_objects(&superblock);
+    let base = match &delta.from {
+        Some(from) => reachable_objects(&repo, from)?,
+        None => HashSet::new(),
+    };
     let missing: Vec<ObjectName> = reachable_objects(&repo, to)?
         .into_iter()
         .filter(|o| o.object_type() != ObjectType::Commit)
-        .filter(|o| !parts.contains(o) && !fallbacks.contains(o))
+        .filter(|o| !parts.contains(o) && !fallbacks.contains(o) && !base.contains(o))
         .collect();
     let endianness = metadata.lookup::<u8>("ostree.endianness").ok().flatten();
     if !missing.is_empty() && !matches!(endianness, Some(b'l' | b'B')) {
@@ -193,7 +201,7 @@ pub fn rekey_delta(repo_path: &Path, from: &str, to: &str) -> Result<(), OstreeE
             b'B'
         });
 
-    metadata.remove(&commitmeta_key(&src_delta)?);
+    metadata.remove(&commitmeta_key(delta)?);
     if let Some(detached) = repo
         .read_commit_detached_metadata(to, gio::Cancellable::NONE)
         .map_err(internal_error)?
@@ -201,7 +209,7 @@ pub fn rekey_delta(repo_path: &Path, from: &str, to: &str) -> Result<(), OstreeE
         metadata.insert_value(&commitmeta_key(&dst_delta)?, &detached);
     }
 
-    let tmp = tempfile::TempDir::new_in(repo_path.join("tmp")).map_err(internal_error)?;
+    let tmp = tempfile::TempDir::new_in(dst_repo.join("tmp")).map_err(internal_error)?;
     let staged_path = tmp.path().join("delta");
     let mut headers: Vec<glib::Variant> = superblock.child_value(6).iter().collect();
     link_parts(&src_path, &staged_path, headers.len())?;
@@ -225,7 +233,7 @@ pub fn rekey_delta(repo_path: &Path, from: &str, to: &str) -> Result<(), OstreeE
     ]);
     fs::write(staged_path.join("superblock"), superblock.data()).map_err(internal_error)?;
 
-    let dst_path = dst_delta.delta_path(repo_path)?;
+    let dst_path = dst_delta.delta_path(dst_repo)?;
     fs::create_dir_all(dst_path.parent().unwrap()).map_err(internal_error)?;
     fs::rename(&staged_path, &dst_path).map_err(internal_error)
 }
@@ -409,11 +417,11 @@ mod tests {
 
         let new_delta_path = Delta::new(None, new).delta_path(&src).unwrap();
         fs::create_dir_all(new_delta_path.join("in-the-way")).unwrap();
-        assert!(rekey_delta(&src, old, new).is_err());
+        assert!(rekey_delta(&src, &src, &Delta::new(None, old), new).is_err());
         validate_delta(&src, old).unwrap();
         fs::remove_dir_all(&new_delta_path).unwrap();
 
-        rekey_delta(&src, old, new).unwrap();
+        rekey_delta(&src, &src, &Delta::new(None, old), new).unwrap();
         validate_delta(&src, new).unwrap();
         ostree(&src, &["summary", "-u"]);
 
@@ -458,10 +466,99 @@ mod tests {
     }
 
     #[test]
+    fn rekeyed_update_delta_carries_only_new_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst, tree) = (
+            dir.path().join("src"),
+            dir.path().join("dst"),
+            dir.path().join("tree"),
+        );
+        fs::create_dir_all(tree.join("files")).unwrap();
+        fs::write(tree.join("files/big"), vec![7u8; 2_000_000]).unwrap();
+        fs::write(tree.join("files/small"), "small").unwrap();
+        let ref_name = "app/org.test.App/x86_64/stable";
+        let tree_arg = format!("--tree=dir={}", tree.display());
+        let commit = |extra: &[&str]| {
+            let mut args = vec![
+                "commit",
+                "--canonical-permissions",
+                "-b",
+                ref_name,
+                &tree_arg,
+            ];
+            args.extend(extra);
+            ostree(&src, &args).trim().to_string()
+        };
+        ostree(&src, &["init", "--mode=archive"]);
+        let base = commit(&[]);
+        fs::write(tree.join("files/small"), "changed").unwrap();
+        let old = commit(&[]);
+        ostree(
+            &src,
+            &[
+                "static-delta",
+                "generate",
+                "--min-fallback-size=1",
+                &format!("--from={base}"),
+                &format!("--to={old}"),
+            ],
+        );
+        fs::write(tree.join("files/extra"), "added by hook").unwrap();
+        let new = commit(&["--add-metadata-string=xa.subsets=floss"]);
+
+        rekey_delta(&src, &src, &Delta::new(Some(&base), &old), &new).unwrap();
+
+        let superblock = load_superblock(&Delta::new(Some(&base), &new).delta_path(&src).unwrap())
+            .unwrap()
+            .unwrap();
+        let headers = superblock.child_value(6);
+        assert_eq!(headers.n_children(), 2);
+        assert!(headers.child_value(1).child_value(3).get::<u64>().unwrap() < 1_000_000);
+
+        ostree(&src, &["summary", "-u"]);
+        ostree(&dst, &["init", "--mode=bare-user-only"]);
+        ostree(
+            &dst,
+            &[
+                "remote",
+                "add",
+                "--no-gpg-verify",
+                "origin",
+                &format!("file://{}", src.display()),
+            ],
+        );
+        ostree(
+            &dst,
+            &[
+                "pull",
+                "--disable-static-deltas",
+                "origin",
+                &format!("{ref_name}@{base}"),
+            ],
+        );
+        let pull = ostree(
+            &dst,
+            &["pull", "--require-static-deltas", "origin", ref_name],
+        );
+        assert!(pull.contains("2 delta parts"), "{pull}");
+        ostree(&dst, &["fsck"]);
+        assert_eq!(
+            ostree(&dst, &["rev-parse", &format!("origin:{ref_name}")]).trim(),
+            new
+        );
+    }
+
+    #[test]
     fn rekey_without_delta_is_noop() {
         let dir = tempfile::tempdir().unwrap();
         ostree(dir.path(), &["init", "--mode=archive"]);
-        rekey_delta(dir.path(), &"a".repeat(64), &"b".repeat(64)).unwrap();
+        rekey_delta(
+            dir.path(),
+            dir.path(),
+            &Delta::new(None, &"a".repeat(64)),
+            &"b".repeat(64),
+        )
+        .unwrap();
         validate_delta(dir.path(), &"b".repeat(64)).unwrap();
         assert!(list_deltas(dir.path()).is_empty());
     }
