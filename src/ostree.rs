@@ -247,8 +247,8 @@ fn link_parts(src_path: &Path, dst_path: &Path, n_parts: usize) -> Result<(), Os
     Ok(())
 }
 
-pub fn validate_delta(repo_path: &Path, commit: &str) -> Result<(), OstreeError> {
-    let delta_path = Delta::new(None, commit).delta_path(repo_path)?;
+pub fn validate_delta(repo_path: &Path, delta: &Delta) -> Result<(), OstreeError> {
+    let delta_path = delta.delta_path(repo_path)?;
     let Some(superblock) = load_superblock(&delta_path)? else {
         return Ok(());
     };
@@ -272,17 +272,32 @@ pub fn validate_delta(repo_path: &Path, commit: &str) -> Result<(), OstreeError>
     fs::write(offline_path.join("superblock"), offline_superblock.data())
         .map_err(internal_error)?;
 
+    let repo = open_repo(repo_path)?;
+    let base_repo = repo
+        .parent()
+        .and_then(|parent| parent.path().path())
+        .unwrap_or_else(|| repo_path.to_path_buf());
     let mut repo_arg = std::ffi::OsString::from("--repo=");
     repo_arg.push(&scratch_path);
-    let command = "ostree static-delta apply-offline";
-    for args in [
+    let mut steps: Vec<(&str, Vec<&std::ffi::OsStr>)> = vec![(
+        "ostree init",
         vec!["init".as_ref(), "--mode=bare-user-only".as_ref()],
+    )];
+    if let Some(from) = &delta.from {
+        steps.push((
+            "ostree pull-local",
+            vec!["pull-local".as_ref(), base_repo.as_os_str(), from.as_ref()],
+        ));
+    }
+    steps.push((
+        "ostree static-delta apply-offline",
         vec![
             "static-delta".as_ref(),
             "apply-offline".as_ref(),
             offline_path.as_os_str(),
         ],
-    ] {
+    ));
+    for (command, args) in steps {
         let output = std::process::Command::new("ostree")
             .arg(&repo_arg)
             .args(args)
@@ -293,7 +308,7 @@ pub fn validate_delta(repo_path: &Path, commit: &str) -> Result<(), OstreeError>
 
     let scratch = open_repo(&scratch_path)?;
     let (parts, fallbacks) = delta_objects(&superblock);
-    let reachable = reachable_objects(&open_repo(repo_path)?, commit)?;
+    let reachable = reachable_objects(&repo, &delta.to)?;
     for object in parts.iter().chain(reachable.difference(&fallbacks)) {
         let present = scratch
             .has_object(
@@ -304,7 +319,7 @@ pub fn validate_delta(repo_path: &Path, commit: &str) -> Result<(), OstreeError>
             .map_err(internal_error)?;
         if !present {
             return Err(OstreeError::InternalError(format!(
-                "Delta for {commit} lacks {:?} {}",
+                "Delta {delta} lacks {:?} {}",
                 object.object_type(),
                 object.checksum()
             )));
@@ -397,7 +412,7 @@ mod tests {
             ],
         );
 
-        validate_delta(&src, old).unwrap();
+        validate_delta(&src, &Delta::new(None, old)).unwrap();
 
         fs::write(tree.join("files/small"), "rewritten").unwrap();
         std::os::unix::fs::symlink("small", tree.join("files/link")).unwrap();
@@ -418,11 +433,11 @@ mod tests {
         let new_delta_path = Delta::new(None, new).delta_path(&src).unwrap();
         fs::create_dir_all(new_delta_path.join("in-the-way")).unwrap();
         assert!(rekey_delta(&src, &src, &Delta::new(None, old), new).is_err());
-        validate_delta(&src, old).unwrap();
+        validate_delta(&src, &Delta::new(None, old)).unwrap();
         fs::remove_dir_all(&new_delta_path).unwrap();
 
         rekey_delta(&src, &src, &Delta::new(None, old), new).unwrap();
-        validate_delta(&src, new).unwrap();
+        validate_delta(&src, &Delta::new(None, new)).unwrap();
         ostree(&src, &["summary", "-u"]);
 
         assert!(ostree(&src, &["static-delta", "list"]).contains(new));
@@ -462,7 +477,7 @@ mod tests {
             _ => superblock.child_value(i),
         }));
         fs::write(delta_path.join("superblock"), without_added_part.data()).unwrap();
-        assert!(validate_delta(&src, new).is_err());
+        assert!(validate_delta(&src, &Delta::new(None, new)).is_err());
     }
 
     #[test]
@@ -549,6 +564,78 @@ mod tests {
     }
 
     #[test]
+    fn validates_update_delta_with_base_in_parent_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, build, tree) = (
+            dir.path().join("main"),
+            dir.path().join("build"),
+            dir.path().join("tree"),
+        );
+        fs::create_dir_all(tree.join("files")).unwrap();
+        fs::write(tree.join("files/big"), vec![7u8; 2_000_000]).unwrap();
+        fs::write(tree.join("files/small"), "small").unwrap();
+        let tree_arg = format!("--tree=dir={}", tree.display());
+        let commit = || {
+            ostree(
+                &main,
+                &[
+                    "commit",
+                    "--canonical-permissions",
+                    "-b",
+                    "app/org.test.App/x86_64/stable",
+                    &tree_arg,
+                ],
+            )
+            .trim()
+            .to_string()
+        };
+        ostree(&main, &["init", "--mode=archive"]);
+        let base = commit();
+        fs::write(tree.join("files/small"), "changed").unwrap();
+        let new = commit();
+        ostree(
+            &main,
+            &[
+                "static-delta",
+                "generate",
+                "--min-fallback-size=1",
+                &format!("--from={base}"),
+                &format!("--to={new}"),
+            ],
+        );
+
+        ostree(&build, &["init", "--mode=archive"]);
+        ostree(
+            &build,
+            &["config", "set", "core.parent", main.to_str().unwrap()],
+        );
+        let delta = Delta::new(Some(&base), &new);
+        let delta_path = delta.delta_path(&build).unwrap();
+        fs::create_dir_all(delta_path.parent().unwrap()).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(delta.delta_path(&main).unwrap())
+            .arg(&delta_path)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+
+        validate_delta(&build, &delta).unwrap();
+
+        let superblock = load_superblock(&delta_path).unwrap().unwrap();
+        let headers = superblock.child_value(6);
+        let without_parts = glib::Variant::tuple_from_iter((0..8).map(|i| match i {
+            6 => glib::Variant::array_from_iter_with_type(
+                headers.type_().element(),
+                Vec::<glib::Variant>::new(),
+            ),
+            _ => superblock.child_value(i),
+        }));
+        fs::write(delta_path.join("superblock"), without_parts.data()).unwrap();
+        assert!(validate_delta(&build, &delta).is_err());
+    }
+
+    #[test]
     fn rekey_without_delta_is_noop() {
         let dir = tempfile::tempdir().unwrap();
         ostree(dir.path(), &["init", "--mode=archive"]);
@@ -559,7 +646,7 @@ mod tests {
             &"b".repeat(64),
         )
         .unwrap();
-        validate_delta(dir.path(), &"b".repeat(64)).unwrap();
+        validate_delta(dir.path(), &Delta::new(None, &"b".repeat(64))).unwrap();
         assert!(list_deltas(dir.path()).is_empty());
     }
 }
