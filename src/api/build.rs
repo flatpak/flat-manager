@@ -7,16 +7,17 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::clone::Clone;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path;
 
-use crate::config::Config;
+use crate::config::{Config, RepoConfig};
 use crate::db::*;
 use crate::errors::{ApiError, JobError};
 use crate::jobs::{update_build_status_after_check, JobQueue, ProcessJobs};
 use crate::models::{Build, BuildRef, Check, CheckStatus, NewBuild, NewBuildRef};
-use crate::ostree::init_ostree_repo;
+use crate::ostree::{self, init_ostree_repo};
 use crate::tokens::{self, Claims, ClaimsScope, ClaimsValidator};
 
 use super::utils::{respond_with_url, save_file, UploadState};
@@ -348,6 +349,55 @@ pub async fn missing_objects(
     .map_err(|err| ApiError::InternalServerError(err.to_string()))?;
 
     Ok(HttpResponse::Ok().json(MissingObjectsResponse { missing }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeltaBasesArgs {
+    refs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct DeltaBasesResponse {
+    repo_url: String,
+    bases: HashMap<String, String>,
+}
+
+fn delta_bases_for_refs(repoconfig: &RepoConfig, refs: Vec<String>) -> HashMap<String, String> {
+    let repo_path = repoconfig.get_abs_repo_path();
+    refs.into_iter()
+        .filter(|ref_name| {
+            ref_name.starts_with("app/") && repoconfig.get_delta_depth_for_ref(ref_name) >= 2
+        })
+        .filter_map(|ref_name| {
+            let commit = ostree::parse_ref(&repo_path, &ref_name).ok()?;
+            let delta_path = ostree::Delta::new(None, &commit)
+                .delta_path(&repo_path)
+                .ok()?;
+            delta_path
+                .join("superblock")
+                .is_file()
+                .then_some((ref_name, commit))
+        })
+        .collect()
+}
+
+pub async fn delta_bases(
+    args: Json<DeltaBasesArgs>,
+    params: Path<BuildPathParams>,
+    db: Data<Db>,
+    config: Data<Config>,
+    req: HttpRequest,
+) -> Result<HttpResponse, ApiError> {
+    let build = lookup_authorized_build(&req, db.get_ref(), params.id, ClaimsScope::Upload).await?;
+    let repoconfig = config.get_repoconfig(&build.repo)?.clone();
+    let repo_url = repoconfig.get_base_url(&config);
+    let refs = args.into_inner().refs;
+    let bases = web::block(move || delta_bases_for_refs(&repoconfig, refs))
+        .await
+        .map_err(|err| ApiError::InternalServerError(err.to_string()))?;
+
+    Ok(HttpResponse::Ok().json(DeltaBasesResponse { repo_url, bases }))
 }
 
 fn prefixes_are_global(prefixes: &[String]) -> bool {
@@ -1017,5 +1067,69 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("unknown field `prefix`"));
+    }
+
+    #[test]
+    fn offers_published_scratch_delta_for_deep_app_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, tree) = (dir.path().join("repo"), dir.path().join("tree"));
+        let ostree = |args: &[&str]| {
+            let output = std::process::Command::new("ostree")
+                .arg(format!("--repo={}", repo.display()))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        ostree(&["init", "--mode=archive"]);
+        fs::create_dir_all(&tree).unwrap();
+        let tree_arg = format!("--tree=dir={}", tree.display());
+        let deep = "app/org.test.Deep/x86_64/stable";
+        let mut deep_commit = String::new();
+        for ref_name in [
+            deep,
+            "app/org.test.Shallow/x86_64/stable",
+            "app/org.test.NoDelta/x86_64/stable",
+            "runtime/org.test.Deep/x86_64/stable",
+        ] {
+            fs::write(tree.join("file"), ref_name).unwrap();
+            let commit = ostree(&["commit", "-b", ref_name, &tree_arg]);
+            if !ref_name.contains("NoDelta") {
+                ostree(&[
+                    "static-delta",
+                    "generate",
+                    "--empty",
+                    &format!("--to={commit}"),
+                ]);
+            }
+            if ref_name == deep {
+                deep_commit = commit;
+            }
+        }
+        let repoconfig: RepoConfig = serde_json::from_value(serde_json::json!({
+            "path": repo,
+            "subsets": {},
+            "deltas": [
+                {"id": ["org.test.Deep", "org.test.NoDelta", "org.test.Missing"], "depth": 2},
+                {"id": ["org.test.Shallow"], "depth": 1},
+            ],
+        }))
+        .unwrap();
+
+        let bases = delta_bases_for_refs(
+            &repoconfig,
+            [
+                deep,
+                "app/org.test.Shallow/x86_64/stable",
+                "app/org.test.NoDelta/x86_64/stable",
+                "app/org.test.Missing/x86_64/stable",
+                "runtime/org.test.Deep/x86_64/stable",
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+
+        assert_eq!(bases, HashMap::from([(deep.to_string(), deep_commit)]));
     }
 }

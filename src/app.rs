@@ -206,6 +206,10 @@ pub fn create_app(
                             .route(web::get().to(api::build::missing_objects)),
                     )
                     .service(
+                        web::resource("/build/{id}/delta_bases")
+                            .route(web::post().to(api::build::delta_bases)),
+                    )
+                    .service(
                         web::resource("/build/{id}/add_extra_ids")
                             .route(web::post().to(api::build::add_extra_ids)),
                     )
