@@ -142,13 +142,36 @@ impl CommitJobInstance {
             }
         }
 
-        for commit in commits.values() {
-            let delta = ostree::Delta::new(None, commit);
-            if let Err(e) = ostree::validate_delta(&build_repo_path, &delta) {
+        let upload_deltas = ostree::list_deltas(&upload_path);
+        for build_ref in build_refs {
+            let commit = &commits[&build_ref.ref_name];
+            for delta in upload_deltas
+                .iter()
+                .filter(|d| d.from.is_some() && d.to == build_ref.commit)
+            {
+                let target = ostree::Delta::new(delta.from.as_deref(), commit);
+                if target.delta_path(&build_repo_path)?.exists() {
+                    continue;
+                }
+                if let Err(e) = ostree::rekey_delta(&upload_path, &build_repo_path, delta, commit) {
+                    job_log_and_info!(
+                        self.job_id,
+                        conn,
+                        &format!("Dropping uploaded delta {delta}: {e}"),
+                    );
+                }
+            }
+        }
+
+        for delta in ostree::list_deltas(&build_repo_path)
+            .iter()
+            .filter(|d| commits.values().any(|c| *c == d.to))
+        {
+            if let Err(e) = ostree::validate_delta(&build_repo_path, delta) {
                 job_log_and_info!(
                     self.job_id,
                     conn,
-                    &format!("Removing invalid delta for {commit}: {e}"),
+                    &format!("Removing invalid delta {delta}: {e}"),
                 );
                 fs::remove_dir_all(delta.delta_path(&build_repo_path)?)?;
             }
