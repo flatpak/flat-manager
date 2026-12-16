@@ -10,12 +10,6 @@ edition = "2021"
 members = ["common", "client"]
 default-members = [".", "common", "client"]
 
-# Vendored actix-multipart 0.7.2 with a one-line fix for a silent field-drop bug in
-# the streaming parser (boundary delimiter split across a network chunk). See
-# vendor/actix-multipart/README.flatmanager.md. Remove once fixed upstream.
-[patch.crates-io]
-actix-multipart = { path = "vendor/actix-multipart" }
-
 [lib]
 name = "flatmanager"
 path = "src/lib.rs"
@@ -29,7 +23,7 @@ env_logger = { version = "0.11", default-features = false, features = ["humantim
 
 actix = "0.13"
 actix-files = "0.7"
-actix-multipart = { version = "0.7", default-features = false }
+actix-multipart = { version = "0.8", default-features = false }
 actix-service = "2"
 actix-web = { version = "4", default-features = false, features = ["compress-gzip"] }
 base64 = "0.23"
