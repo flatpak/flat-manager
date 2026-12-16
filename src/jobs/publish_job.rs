@@ -64,11 +64,7 @@ impl PublishJobInstance {
             .as_ref()
             .and_then(|x| x.build_command(&build_repo_path))
         {
-            let old_commits = if repoconfig.rekey_deltas {
-                ostree::list_ref_commits(&build_repo_path)?
-            } else {
-                HashMap::new()
-            };
+            let old_commits = ostree::list_ref_commits(&build_repo_path)?;
 
             job_log_and_info!(self.job_id, conn, "Running publish hook");
 
@@ -77,20 +73,14 @@ impl PublishJobInstance {
 
             do_command(hook)?;
 
-            if repoconfig.rekey_deltas {
-                for (ref_name, new_commit) in ostree::list_ref_commits(&build_repo_path)? {
-                    if let Some(old_commit) =
-                        old_commits.get(&ref_name).filter(|c| **c != new_commit)
-                    {
-                        if let Err(e) =
-                            ostree::rekey_delta(&build_repo_path, old_commit, &new_commit)
-                        {
-                            job_log_and_info!(
-                                self.job_id,
-                                conn,
-                                &format!("Failed to re-key delta for {ref_name}: {e}"),
-                            );
-                        }
+            for (ref_name, new_commit) in ostree::list_ref_commits(&build_repo_path)? {
+                if let Some(old_commit) = old_commits.get(&ref_name).filter(|c| **c != new_commit) {
+                    if let Err(e) = ostree::rekey_delta(&build_repo_path, old_commit, &new_commit) {
+                        job_log_and_info!(
+                            self.job_id,
+                            conn,
+                            &format!("Failed to re-key delta for {ref_name}: {e}"),
+                        );
                     }
                 }
             }
