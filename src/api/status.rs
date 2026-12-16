@@ -124,3 +124,66 @@ pub async fn status(db: Data<Db>) -> Result<HttpResponse, ApiError> {
     let s = render_status(db.list_active_jobs().await?);
     Ok(HttpResponse::Ok().content_type("text/html").body(s))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: i32, kind: i16, status: JobStatus, log: &str) -> Job {
+        Job {
+            id,
+            kind,
+            status: status as i16,
+            contents: "{\"refs\": \"<b>\"}".to_string(),
+            results: Some("<i>".to_string()),
+            log: log.to_string(),
+            start_after: None,
+            repo: None,
+        }
+    }
+
+    #[test]
+    fn job_page_escapes_job_output() {
+        let page = render_job(job(
+            7,
+            JobKind::Commit.to_db(),
+            JobStatus::Started,
+            "<script>alert('x')</script> & more",
+        ));
+
+        assert!(page.contains("<h1>Job 7 - Commit: Started</h1>"));
+        assert!(!page.contains("<script>"));
+        assert!(page
+            .contains("<pre>&lt;script&gt;alert(&#x27;x&#x27;)&lt;/script&gt; &amp; more</pre>"));
+        assert!(page.contains("<pre>{&quot;refs&quot;: &quot;&lt;b&gt;&quot;}</pre>"));
+        assert!(page.contains("<pre>&lt;i&gt;</pre>"));
+    }
+
+    #[test]
+    fn job_page_refreshes_until_job_finishes() {
+        for (status, refreshes) in [
+            (JobStatus::New, true),
+            (JobStatus::Started, true),
+            (JobStatus::Ended, false),
+            (JobStatus::Broken, false),
+        ] {
+            let page = render_job(job(1, JobKind::Publish.to_db(), status, ""));
+            assert_eq!(page.contains("http-equiv=\"refresh\""), refreshes);
+        }
+    }
+
+    #[test]
+    fn status_page_lists_active_jobs() {
+        let page = render_status(vec![
+            job(3, JobKind::Commit.to_db(), JobStatus::New, ""),
+            job(5, 99, JobStatus::Started, ""),
+        ]);
+
+        assert!(page
+            .contains("<tr><td><a href=\"/status/3\">3</a></td><td>Commit</td><td>New</td></tr>"));
+        assert!(page.contains(
+            "<tr><td><a href=\"/status/5\">5</a></td><td>Unknown</td><td>Started</td></tr>"
+        ));
+        assert!(page.contains(env!("CARGO_PKG_VERSION")));
+    }
+}

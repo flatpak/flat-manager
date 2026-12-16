@@ -269,6 +269,14 @@ wait_for_repo_summary("http://127.0.0.1:8080/repo/stable")
 # Each job must have been announced once with a valid signature
 rejected_commit = check_pipeline_webhooks(sink)
 
+commit_job_id = rejected_commit.job["id"]
+with urllib.request.urlopen(f"http://127.0.0.1:8080/status/{commit_job_id}") as resp:
+    job_page = resp.read().decode()
+assert f"<h1>Job {commit_job_id} - Commit: Ended</h1>" in job_page, job_page
+assert 'http-equiv="refresh"' not in job_page, job_page
+with urllib.request.urlopen("http://127.0.0.1:8080/status") as resp:
+    assert "<h3>Active jobs</h3>" in resp.read().decode()
+
 # Make sure the app installs successfully
 exec(
     [
