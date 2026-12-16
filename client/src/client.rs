@@ -1,4 +1,4 @@
-use super::{check_token_expiry, GenerateStaticDeltasArgs, PushArgs};
+use super::PushArgs;
 use flat_manager_common::ostree::Delta;
 use flate2::{write::GzEncoder, Compression};
 use libostree::{self, gio, glib};
@@ -606,144 +606,8 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
     pattern_index == pattern.len()
 }
 
-fn delta_app_id(ref_name: &str) -> Option<&str> {
-    let mut parts = ref_name.split('/');
-    match (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) {
-        (Some("app" | "runtime"), Some(app_id), Some(_), Some(_), None) => Some(app_id),
-        _ => None,
-    }
-}
-
 fn should_skip_delta(app_id: &str, globs: &[String]) -> bool {
     globs.iter().any(|glob| glob_matches(glob, app_id))
-}
-
-fn generate_missing_deltas(
-    repo: &libostree::Repo,
-    refs: &[(String, String)],
-    ignore_delta: &[String],
-    continue_on_error: bool,
-) -> Result<HashSet<String>, ClientError> {
-    let existing_deltas = repo
-        .list_static_delta_names(gio::Cancellable::NONE)?
-        .into_iter()
-        .map(|name| name.to_string())
-        .collect::<HashSet<_>>();
-    let mut generated_commits = HashSet::new();
-    let mut failed_deltas = HashSet::new();
-    let params = glib::VariantDict::new(None);
-    params.insert("min-fallback-size", 1u32);
-    let params = params.end();
-
-    for (ref_name, commit) in refs {
-        let Some(app_id) = delta_app_id(ref_name) else {
-            continue;
-        };
-        if should_skip_delta(app_id, ignore_delta)
-            || existing_deltas.contains(commit)
-            || !generated_commits.insert(commit)
-        {
-            continue;
-        }
-
-        println!("Generating delta {ref_name}: {commit}");
-        if let Err(err) = repo.static_delta_generate(
-            libostree::StaticDeltaGenerateOpt::Major,
-            None,
-            commit,
-            None,
-            Some(&params),
-            gio::Cancellable::NONE,
-        ) {
-            let message = format!("Failed to generate delta for {ref_name} ({commit}): {err}");
-            if !continue_on_error {
-                return Err(ClientError::Ostree(message));
-            }
-            log::warn!("{message}");
-            failed_deltas.insert(commit.clone());
-        }
-    }
-
-    Ok(failed_deltas)
-}
-
-fn open_repo(repo_path: &str) -> Result<libostree::Repo, ClientError> {
-    let repo_file = gio::File::for_path(repo_path);
-    let repo = libostree::Repo::new(&repo_file);
-    repo.open(gio::Cancellable::NONE)
-        .map_err(|err| ClientError::Usage(format!("Can't open repo {repo_path}: {err}")))?;
-    Ok(repo)
-}
-
-fn resolve_refs(
-    repo: &libostree::Repo,
-    branches: &[String],
-) -> Result<Vec<(String, String)>, ClientError> {
-    let refs: HashMap<String, String> = if branches.is_empty() {
-        repo.list_refs_ext(
-            None,
-            libostree::RepoListRefsExtFlags::NONE,
-            gio::Cancellable::NONE,
-        )?
-        .into_iter()
-        .filter(|(name, _)| {
-            name.starts_with("app/")
-                || name.starts_with("runtime/")
-                || name.starts_with("screenshots/")
-        })
-        .collect()
-    } else {
-        let mut refs = HashMap::new();
-        for branch in branches {
-            let rev = repo
-                .resolve_rev(branch, false)?
-                .ok_or_else(|| ClientError::Usage(format!("No such ref: {branch}")))?;
-            refs.insert(branch.clone(), rev.to_string());
-        }
-        refs
-    };
-
-    let mut ref_pairs: Vec<(String, String)> = refs.into_iter().collect();
-    ref_pairs.sort_by(|(left_name, _), (right_name, _)| left_name.cmp(right_name));
-    Ok(ref_pairs)
-}
-
-async fn generate_deltas(
-    repo: &libostree::Repo,
-    refs: &[(String, String)],
-    ignore_delta: &[String],
-    continue_on_error: bool,
-) -> Result<HashSet<String>, ClientError> {
-    println!("Generating static deltas");
-    let repo = repo.clone();
-    let refs = refs.to_vec();
-    let ignore_delta = ignore_delta.to_vec();
-    let failed_deltas = tokio::task::spawn_blocking(move || {
-        generate_missing_deltas(&repo, &refs, &ignore_delta, continue_on_error)
-    })
-    .await
-    .map_err(|err| ClientError::Ostree(format!("Delta generation task failed: {err}")))??;
-    Ok(failed_deltas)
-}
-
-pub async fn generate_static_deltas(args: &GenerateStaticDeltasArgs) -> Result<(), ClientError> {
-    let repo = open_repo(&args.repo_path)?;
-    let mut refs = resolve_refs(&repo, &args.branches)?;
-    refs.retain(|(ref_name, _)| delta_app_id(ref_name).is_some());
-    if refs.is_empty() {
-        println!("No matching refs");
-        return Ok(());
-    }
-
-    generate_deltas(&repo, &refs, &args.ignore_delta, false)
-        .await
-        .map(|_| ())
 }
 
 pub struct JobPoller<'a> {
@@ -1079,7 +943,6 @@ impl ApiClient {
         deltas: &[String],
         refs: &[(String, String)],
         ignore_delta: &[String],
-        failed_deltas: &HashSet<String>,
     ) -> Result<(), ClientError> {
         if deltas.is_empty() {
             return Ok(());
@@ -1088,11 +951,12 @@ impl ApiClient {
         let mut req = Vec::new();
 
         for (ref_name, commit) in refs {
-            let Some(app_id) = delta_app_id(ref_name) else {
+            let ref_parts: Vec<&str> = ref_name.split('/').collect();
+            if ref_parts.len() != 4 || (ref_parts[0] != "app" && ref_parts[0] != "runtime") {
                 continue;
-            };
+            }
 
-            if should_skip_delta(app_id, ignore_delta) || failed_deltas.contains(commit) {
+            if should_skip_delta(ref_parts[1], ignore_delta) {
                 continue;
             }
 
@@ -1186,23 +1050,43 @@ impl ApiClient {
     }
 
     pub async fn push_build(&self, args: &PushArgs) -> Result<Value, ClientError> {
-        let repo = open_repo(&args.repo_path)?;
-        let ref_pairs = resolve_refs(&repo, &args.branches)?;
+        let repo_file = gio::File::for_path(&args.repo_path);
+        let repo = libostree::Repo::new(&repo_file);
+        repo.open(gio::Cancellable::NONE).map_err(|err| {
+            ClientError::Usage(format!("Can't open repo {}: {}", args.repo_path, err))
+        })?;
 
-        if ref_pairs.is_empty() {
+        let refs: HashMap<String, String> = if args.branches.is_empty() {
+            repo.list_refs_ext(
+                None,
+                libostree::RepoListRefsExtFlags::NONE,
+                gio::Cancellable::NONE,
+            )?
+            .into_iter()
+            .filter(|(name, _)| {
+                name.starts_with("app/")
+                    || name.starts_with("runtime/")
+                    || name.starts_with("screenshots/")
+            })
+            .collect()
+        } else {
+            let mut refs = HashMap::new();
+            for branch in &args.branches {
+                let rev = repo
+                    .resolve_rev(branch, false)?
+                    .ok_or_else(|| ClientError::Usage(format!("No such ref: {branch}")))?;
+                refs.insert(branch.clone(), rev.to_string());
+            }
+            refs
+        };
+
+        if refs.is_empty() {
             println!("No matching refs to upload");
             return self.get_build(&args.build_url).await;
         }
 
-        let failed_deltas = if args.generate_static_deltas {
-            self.get_build(&args.build_url).await?;
-            let failed_deltas =
-                generate_deltas(&repo, &ref_pairs, &args.ignore_delta, true).await?;
-            check_token_expiry(&self.token)?;
-            failed_deltas
-        } else {
-            HashSet::new()
-        };
+        let mut ref_pairs: Vec<(String, String)> = refs.into_iter().collect();
+        ref_pairs.sort_by(|(left_name, _), (right_name, _)| left_name.cmp(right_name));
 
         let minimal_upload_client = if args.minimal_token {
             let manager_url = build_url_to_manager(&args.build_url)?;
@@ -1341,7 +1225,6 @@ impl ApiClient {
                 &deltas,
                 &ref_pairs,
                 &args.ignore_delta,
-                &failed_deltas,
             )
             .await?;
 
@@ -1827,25 +1710,6 @@ mod tests {
         assert!(glob_matches("org.?xample.App", "org.example.App"));
         assert!(glob_matches("org.example.App", "org.example.App"));
         assert!(!glob_matches("org.example.App", "org.example.Other"));
-    }
-
-    #[test]
-    fn selects_only_app_and_runtime_refs_for_deltas() {
-        assert_eq!(
-            delta_app_id("app/org.example.App/x86_64/stable"),
-            Some("org.example.App")
-        );
-        assert_eq!(
-            delta_app_id("runtime/org.example.Runtime/aarch64/stable"),
-            Some("org.example.Runtime")
-        );
-        assert_eq!(delta_app_id("screenshots/org.example.App"), None);
-        assert_eq!(delta_app_id("appstream2/x86_64"), None);
-        assert_eq!(delta_app_id("app/org.example.App/stable"), None);
-        assert_eq!(
-            delta_app_id("app/org.example.App/x86_64/stable/extra"),
-            None
-        );
     }
 
     #[test]
