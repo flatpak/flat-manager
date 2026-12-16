@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install dependencies
-        run: sudo apt-get install -y libostree-dev
+        run: sudo apt-get install -y libostree-dev ostree
       - name: Check
         run: cargo test
 
