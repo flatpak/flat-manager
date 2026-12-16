@@ -201,9 +201,12 @@ pub fn rekey_delta(repo_path: &Path, from: &str, to: &str) -> Result<(), OstreeE
         metadata.insert_value(&commitmeta_key(&dst_delta)?, &detached);
     }
 
+    let tmp = tempfile::TempDir::new_in(repo_path.join("tmp")).map_err(internal_error)?;
+    let staged_path = tmp.path().join("delta");
     let mut headers: Vec<glib::Variant> = superblock.child_value(6).iter().collect();
+    link_parts(&src_path, &staged_path, headers.len())?;
     if !missing.is_empty() {
-        let part_path = src_path.join(headers.len().to_string());
+        let part_path = staged_path.join(headers.len().to_string());
         headers.push(write_part(&repo, &missing, &part_path, swap_endian)?);
     }
 
@@ -220,11 +223,20 @@ pub fn rekey_delta(repo_path: &Path, from: &str, to: &str) -> Result<(), OstreeE
         ),
         superblock.child_value(7),
     ]);
-    fs::write(src_path.join("superblock"), superblock.data()).map_err(internal_error)?;
+    fs::write(staged_path.join("superblock"), superblock.data()).map_err(internal_error)?;
 
     let dst_path = dst_delta.delta_path(repo_path)?;
     fs::create_dir_all(dst_path.parent().unwrap()).map_err(internal_error)?;
-    fs::rename(&src_path, &dst_path).map_err(internal_error)
+    fs::rename(&staged_path, &dst_path).map_err(internal_error)
+}
+
+fn link_parts(src_path: &Path, dst_path: &Path, n_parts: usize) -> Result<(), OstreeError> {
+    fs::create_dir(dst_path).map_err(internal_error)?;
+    for i in 0..n_parts {
+        fs::hard_link(src_path.join(i.to_string()), dst_path.join(i.to_string()))
+            .map_err(internal_error)?;
+    }
+    Ok(())
 }
 
 pub fn validate_delta(repo_path: &Path, commit: &str) -> Result<(), OstreeError> {
@@ -235,14 +247,11 @@ pub fn validate_delta(repo_path: &Path, commit: &str) -> Result<(), OstreeError>
 
     let tmp = tempfile::TempDir::new_in(repo_path.join("tmp")).map_err(internal_error)?;
     let (scratch_path, offline_path) = (tmp.path().join("repo"), tmp.path().join("delta"));
-    fs::create_dir(&offline_path).map_err(internal_error)?;
-    for i in 0..superblock.child_value(6).n_children() {
-        fs::hard_link(
-            delta_path.join(i.to_string()),
-            offline_path.join(i.to_string()),
-        )
-        .map_err(internal_error)?;
-    }
+    link_parts(
+        &delta_path,
+        &offline_path,
+        superblock.child_value(6).n_children(),
+    )?;
     let no_fallbacks = glib::Variant::array_from_iter_with_type(
         glib::VariantTy::new("(yaytt)").unwrap(),
         Vec::<glib::Variant>::new(),
@@ -398,11 +407,17 @@ mod tests {
         );
         let new = new.trim();
 
+        let new_delta_path = Delta::new(None, new).delta_path(&src).unwrap();
+        fs::create_dir_all(new_delta_path.join("in-the-way")).unwrap();
+        assert!(rekey_delta(&src, old, new).is_err());
+        validate_delta(&src, old).unwrap();
+        fs::remove_dir_all(&new_delta_path).unwrap();
+
         rekey_delta(&src, old, new).unwrap();
         validate_delta(&src, new).unwrap();
         ostree(&src, &["summary", "-u"]);
 
-        assert_eq!(ostree(&src, &["static-delta", "list"]).trim(), new);
+        assert!(ostree(&src, &["static-delta", "list"]).contains(new));
         assert!(ostree(&src, &["static-delta", "show", new])
             .contains(&format!("From <scratch>\nTo: {new}\n")));
         ostree(&dst, &["init", "--mode=bare-user-only"]);
