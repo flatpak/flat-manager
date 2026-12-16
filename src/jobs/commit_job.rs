@@ -142,6 +142,17 @@ impl CommitJobInstance {
             }
         }
 
+        for commit in commits.values() {
+            if let Err(e) = ostree::validate_delta(&build_repo_path, commit) {
+                job_log_and_info!(
+                    self.job_id,
+                    conn,
+                    &format!("Removing invalid delta for {commit}: {e}"),
+                );
+                fs::remove_dir_all(ostree::Delta::new(None, commit).delta_path(&build_repo_path)?)?;
+            }
+        }
+
         let mut cmd = Command::new("flatpak");
         cmd.arg("build-update-repo").arg(&build_repo_path);
 

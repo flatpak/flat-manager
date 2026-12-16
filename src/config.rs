@@ -139,6 +139,8 @@ pub struct RepoConfig {
     pub deltas: Vec<DeltaConfig>,
     #[serde(default = "default_depth")]
     pub appstream_delta_depth: u32,
+    #[serde(default)]
+    pub rekey_deltas: bool,
 }
 
 fn default_host() -> String {
