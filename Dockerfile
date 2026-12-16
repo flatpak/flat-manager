@@ -5,7 +5,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs > rustup.sh && \
     sh rustup.sh -y -q
 
 ADD . /src
-RUN cd /src && /root/.cargo/bin/cargo build --release
+RUN cd /src && /root/.cargo/bin/cargo build --release -p flat-manager && \
+    /root/.cargo/bin/cargo build --release -p flat-manager-client
 
 RUN git clone https://github.com/flathub-infra/flat-manager-hooks.git
 RUN cd flat-manager-hooks && /root/.cargo/bin/cargo build --release

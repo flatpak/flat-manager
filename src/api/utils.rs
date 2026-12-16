@@ -2,7 +2,7 @@ use actix_web::http::header::{self, ContentDisposition};
 use actix_web::{error, http, web};
 use actix_web::{HttpRequest, HttpResponse, Result};
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 use log::warn;
 use serde::Serialize;
 use std::fs;

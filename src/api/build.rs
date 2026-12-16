@@ -4,7 +4,7 @@ use actix_web::web::{self, Data, Json, Path, Query};
 use actix_web::{HttpRequest, HttpResponse, ResponseError, Result};
 
 use chrono::Utc;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::clone::Clone;
 use std::fs;
