@@ -1,7 +1,7 @@
 use super::{check_token_expiry, GenerateStaticDeltasArgs, PushArgs};
 use flat_manager_common::ostree::Delta;
 use flate2::{write::GzEncoder, Compression};
-use libostree::{self, gio, glib};
+use libostree::{self, gio, glib, glib::translate::IntoGlib};
 use reqwest::{
     header::{CONTENT_ENCODING, CONTENT_TYPE, LOCATION},
     multipart, Method,
@@ -262,6 +262,18 @@ struct MissingObjectsRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct MissingObjectsResponse {
     missing: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DeltaBasesRequest<'a> {
+    refs: Vec<&'a str>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct DeltaBasesResponse {
+    repo_url: String,
+    bases: HashMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -746,6 +758,44 @@ pub async fn generate_static_deltas(args: &GenerateStaticDeltasArgs) -> Result<(
         .map(|_| ())
 }
 
+fn is_wanted_delta(delta: &Delta, commit: &str, base: Option<&String>) -> bool {
+    delta.to == commit && (delta.from.is_none() || delta.from.as_ref() == base)
+}
+
+fn delta_dir(repo_path: &Path, delta: &Delta) -> Result<PathBuf, ClientError> {
+    let name = delta
+        .to_name()
+        .map_err(|err| ClientError::Ostree(err.to_string()))?;
+    Ok(repo_path.join("deltas").join(&name[..2]).join(&name[2..]))
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, ClientError> + Send + 'static,
+) -> Result<T, ClientError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| ClientError::Ostree(format!("Delta task failed: {err}")))?
+}
+
+fn write_file_object(
+    repo: &libostree::Repo,
+    checksum: &str,
+    data: Vec<u8>,
+) -> Result<(), ClientError> {
+    let length = data.len() as u64;
+    let input = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(data));
+    let (stream, info, xattrs) =
+        libostree::content_stream_parse(true, &input, length, false, gio::Cancellable::NONE)?;
+    let (content, length) = libostree::raw_file_to_content_stream(
+        &stream,
+        &info,
+        Some(&xattrs),
+        gio::Cancellable::NONE,
+    )?;
+    repo.write_content(Some(checksum), &content, length, gio::Cancellable::NONE)?;
+    Ok(())
+}
+
 pub struct JobPoller<'a> {
     client: &'a ApiClient,
     job_url: String,
@@ -1072,15 +1122,233 @@ impl ApiClient {
         Ok(())
     }
 
+    async fn download(&self, url: &str) -> Result<Vec<u8>, ClientError> {
+        self.with_retry(|| async {
+            let response = self.client.get(url).send().await.map_reqwest_err()?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                return Err(ClientError::Http {
+                    url: url.to_owned(),
+                    status,
+                    body: Value::Null,
+                });
+            }
+            Ok(response.bytes().await.map_reqwest_err()?.to_vec())
+        })
+        .await
+    }
+
+    async fn download_scratch_delta(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        dir: &Path,
+    ) -> Result<Vec<String>, ClientError> {
+        let name = Delta::new(None, commit)
+            .to_name()
+            .map_err(|err| ClientError::Ostree(err.to_string()))?;
+        let url = format!("{repo_url}/deltas/{}/{}", &name[..2], &name[2..]);
+        let superblock = glib::Variant::from_data_with_type(
+            self.download(&format!("{url}/superblock")).await?,
+            glib::VariantTy::new("(a{sv}tayay(a{sv}aya(say)sstayay)aya(uayttay)a(yaytt))").unwrap(),
+        );
+        let checksum = |i| hex::encode(superblock.child_value(i).data());
+        if !checksum(2).is_empty() || checksum(3) != commit {
+            return Err(ClientError::Ostree(format!(
+                "Delta at {url} is not a from-scratch delta to {commit}"
+            )));
+        }
+
+        std::fs::create_dir_all(dir)?;
+        for i in 0..superblock.child_value(6).n_children() {
+            let part = self.download(&format!("{url}/{i}")).await?;
+            std::fs::write(dir.join(i.to_string()), part)?;
+        }
+
+        let mut fallbacks = Vec::new();
+        for fallback in superblock.child_value(7).iter() {
+            if fallback.child_value(0).get::<u8>()
+                != Some(libostree::ObjectType::File.into_glib() as u8)
+            {
+                return Err(ClientError::Ostree(format!(
+                    "Delta at {url} has a non-file fallback object"
+                )));
+            }
+            fallbacks.push(hex::encode(fallback.child_value(1).data()));
+        }
+        let no_fallbacks = glib::Variant::array_from_iter_with_type(
+            glib::VariantTy::new("(yaytt)").unwrap(),
+            Vec::<glib::Variant>::new(),
+        );
+        let offline_superblock = glib::Variant::tuple_from_iter(
+            (0..7)
+                .map(|i| superblock.child_value(i))
+                .chain([no_fallbacks]),
+        );
+        std::fs::write(dir.join("superblock"), offline_superblock.data())?;
+        Ok(fallbacks)
+    }
+
+    async fn generate_update_delta(
+        &self,
+        repo_path: &Path,
+        repo_url: &str,
+        base: &str,
+        commit: &str,
+    ) -> Result<(), ClientError> {
+        let target = delta_dir(repo_path, &Delta::new(Some(base), commit))?;
+        if target.join("superblock").exists() {
+            return Ok(());
+        }
+
+        let work = repo_path
+            .join("tmp")
+            .join(format!("flat-manager-delta-{}", std::process::id()));
+        let result = self
+            .generate_update_delta_in(&work, repo_path, repo_url, base, commit, &target)
+            .await;
+        if let Err(err) = std::fs::remove_dir_all(&work).or_else(|err| match err.kind() {
+            ErrorKind::NotFound => Ok(()),
+            _ => Err(err),
+        }) {
+            log::warn!("Failed to remove {}: {err}", work.display());
+        }
+        result
+    }
+
+    async fn generate_update_delta_in(
+        &self,
+        work: &Path,
+        repo_path: &Path,
+        repo_url: &str,
+        base: &str,
+        commit: &str,
+        target: &Path,
+    ) -> Result<(), ClientError> {
+        let offline_path = work.join("delta");
+        let fallbacks = self
+            .download_scratch_delta(repo_url, base, &offline_path)
+            .await?;
+
+        let scratch_path = work.join("repo");
+        let generated_root = scratch_path.clone();
+        let scratch = blocking(move || {
+            let scratch = libostree::Repo::new_for_path(&scratch_path);
+            scratch.create(libostree::RepoMode::Archive, gio::Cancellable::NONE)?;
+            scratch.static_delta_execute_offline(
+                &gio::File::for_path(&offline_path),
+                false,
+                gio::Cancellable::NONE,
+            )?;
+            Ok(scratch)
+        })
+        .await?;
+
+        for checksum in fallbacks {
+            let url = format!(
+                "{repo_url}/objects/{}/{}.filez",
+                &checksum[..2],
+                &checksum[2..]
+            );
+            let data = self.download(&url).await?;
+            let scratch = scratch.clone();
+            blocking(move || write_file_object(&scratch, &checksum, data)).await?;
+        }
+
+        let source = format!("file://{}", repo_path.display());
+        let (base, commit, target) = (base.to_owned(), commit.to_owned(), target.to_owned());
+        blocking(move || {
+            let options = glib::VariantDict::new(None);
+            options.insert("refs", vec![commit.clone()]);
+            options.insert("gpg-verify", false);
+            options.insert("gpg-verify-summary", false);
+            scratch.pull_with_options(&source, &options.end(), None, gio::Cancellable::NONE)?;
+
+            let params = glib::VariantDict::new(None);
+            params.insert("min-fallback-size", 1u32);
+            scratch.static_delta_generate(
+                libostree::StaticDeltaGenerateOpt::Major,
+                Some(&base),
+                &commit,
+                None,
+                Some(&params.end()),
+                gio::Cancellable::NONE,
+            )?;
+
+            let generated = delta_dir(&generated_root, &Delta::new(Some(&base), &commit))?;
+            std::fs::create_dir_all(target.parent().unwrap())?;
+            std::fs::rename(generated, target)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn generate_update_deltas(
+        &self,
+        repo_path: &str,
+        build_url: &str,
+        refs: &[(String, String)],
+        ignore_delta: &[String],
+        failed_deltas: &HashSet<String>,
+    ) -> Result<HashMap<String, String>, ClientError> {
+        let commits: HashMap<&str, &str> = refs
+            .iter()
+            .filter(|(ref_name, commit)| {
+                ref_name.starts_with("app/")
+                    && delta_app_id(ref_name).is_some_and(|id| !should_skip_delta(id, ignore_delta))
+                    && !failed_deltas.contains(commit)
+            })
+            .map(|(ref_name, commit)| (ref_name.as_str(), commit.as_str()))
+            .collect();
+        if commits.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let url = format!("{}/delta_bases", build_url.trim_end_matches('/'));
+        let request = DeltaBasesRequest {
+            refs: commits.keys().copied().collect(),
+        };
+        let response: DeltaBasesResponse = match self.post_json(&url, &request).await {
+            Ok(response) => serde_json::from_value(response.body)?,
+            Err(ClientError::Http { status: 404, .. }) => return Ok(HashMap::new()),
+            Err(err) => return Err(err),
+        };
+        let repo_url = response.repo_url.trim_end_matches('/');
+        let repo_path = std::fs::canonicalize(repo_path)?;
+
+        let mut update_bases = HashMap::new();
+        for (ref_name, base) in response.bases {
+            let Some(&commit) = commits.get(ref_name.as_str()) else {
+                continue;
+            };
+            if base == commit {
+                continue;
+            }
+            println!("Generating delta {ref_name}: {base}-{commit}");
+            match self
+                .generate_update_delta(&repo_path, repo_url, &base, commit)
+                .await
+            {
+                Ok(()) => {
+                    update_bases.insert(ref_name, base);
+                }
+                Err(err) => log::warn!("Failed to generate delta {base}-{commit}: {err}"),
+            }
+        }
+
+        Ok(update_bases)
+    }
+
     async fn upload_deltas(
         &self,
         repo_path: &str,
         build_url: &str,
-        deltas: &[String],
         refs: &[(String, String)],
         ignore_delta: &[String],
         failed_deltas: &HashSet<String>,
+        update_bases: &HashMap<String, String>,
     ) -> Result<(), ClientError> {
+        let deltas = open_repo(repo_path)?.list_static_delta_names(gio::Cancellable::NONE)?;
         if deltas.is_empty() {
             return Ok(());
         }
@@ -1096,9 +1364,9 @@ impl ApiClient {
                 continue;
             }
 
-            for delta in deltas {
+            for delta in &deltas {
                 let parsed_delta = parse_delta_name(delta)?;
-                if parsed_delta.from.is_some() || parsed_delta.to != *commit {
+                if !is_wanted_delta(&parsed_delta, commit, update_bases.get(ref_name)) {
                     continue;
                 }
 
@@ -1194,14 +1462,23 @@ impl ApiClient {
             return self.get_build(&args.build_url).await;
         }
 
-        let failed_deltas = if args.generate_static_deltas {
+        let (failed_deltas, update_bases) = if args.generate_static_deltas {
             self.get_build(&args.build_url).await?;
             let failed_deltas =
                 generate_deltas(&repo, &ref_pairs, &args.ignore_delta, true).await?;
+            let update_bases = self
+                .generate_update_deltas(
+                    &args.repo_path,
+                    &args.build_url,
+                    &ref_pairs,
+                    &args.ignore_delta,
+                    &failed_deltas,
+                )
+                .await?;
             check_token_expiry(&self.token)?;
-            failed_deltas
+            (failed_deltas, update_bases)
         } else {
-            HashSet::new()
+            (HashSet::new(), HashMap::new())
         };
 
         let minimal_upload_client = if args.minimal_token {
@@ -1328,20 +1605,15 @@ impl ApiClient {
             }
         }
 
-        let deltas = repo
-            .list_static_delta_names(gio::Cancellable::NONE)?
-            .into_iter()
-            .map(|name| name.to_string())
-            .collect::<Vec<_>>();
         println!("Uploading deltas");
         upload_client
             .upload_deltas(
                 &args.repo_path,
                 &args.build_url,
-                &deltas,
                 &ref_pairs,
                 &args.ignore_delta,
                 &failed_deltas,
+                &update_bases,
             )
             .await?;
 
@@ -1859,6 +2131,29 @@ mod tests {
             &["org.other.*".to_string()]
         ));
         assert!(!should_skip_delta("org.example.App", &[]));
+    }
+
+    #[test]
+    fn uploads_scratch_and_matching_update_deltas_only() {
+        let (base, commit, other) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let delta = |from: Option<&str>, to: &str| Delta::new(from, to);
+        assert!(is_wanted_delta(&delta(None, &commit), &commit, None));
+        assert!(is_wanted_delta(
+            &delta(Some(&base), &commit),
+            &commit,
+            Some(&base)
+        ));
+        assert!(!is_wanted_delta(
+            &delta(Some(&other), &commit),
+            &commit,
+            Some(&base)
+        ));
+        assert!(!is_wanted_delta(
+            &delta(Some(&base), &commit),
+            &commit,
+            None
+        ));
+        assert!(!is_wanted_delta(&delta(None, &other), &commit, Some(&base)));
     }
 
     #[test]
