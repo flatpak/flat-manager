@@ -1289,14 +1289,12 @@ impl ApiClient {
         build_url: &str,
         refs: &[(String, String)],
         ignore_delta: &[String],
-        failed_deltas: &HashSet<String>,
     ) -> Result<HashMap<String, String>, ClientError> {
         let commits: HashMap<&str, &str> = refs
             .iter()
-            .filter(|(ref_name, commit)| {
+            .filter(|(ref_name, _)| {
                 ref_name.starts_with("app/")
                     && delta_app_id(ref_name).is_some_and(|id| !should_skip_delta(id, ignore_delta))
-                    && !failed_deltas.contains(commit)
             })
             .map(|(ref_name, commit)| (ref_name.as_str(), commit.as_str()))
             .collect();
@@ -1464,19 +1462,17 @@ impl ApiClient {
 
         let (failed_deltas, update_bases) = if args.generate_static_deltas {
             self.get_build(&args.build_url).await?;
-            let failed_deltas =
-                generate_deltas(&repo, &ref_pairs, &args.ignore_delta, true).await?;
-            let update_bases = self
-                .generate_update_deltas(
+            let (failed_deltas, update_bases) = tokio::join!(
+                generate_deltas(&repo, &ref_pairs, &args.ignore_delta, true),
+                self.generate_update_deltas(
                     &args.repo_path,
                     &args.build_url,
                     &ref_pairs,
                     &args.ignore_delta,
-                    &failed_deltas,
-                )
-                .await?;
+                ),
+            );
             check_token_expiry(&self.token)?;
-            (failed_deltas, update_bases)
+            (failed_deltas?, update_bases?)
         } else {
             (HashSet::new(), HashMap::new())
         };
