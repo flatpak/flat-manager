@@ -636,6 +636,16 @@ fn should_skip_delta(app_id: &str, globs: &[String]) -> bool {
     globs.iter().any(|glob| glob_matches(glob, app_id))
 }
 
+fn delta_params() -> glib::Variant {
+    let params = glib::VariantDict::new(None);
+    params.insert("min-fallback-size", 1u32);
+    params.insert(
+        "threads",
+        std::thread::available_parallelism().map_or(1, |n| n.get() as u32),
+    );
+    params.end()
+}
+
 fn generate_missing_deltas(
     repo: &libostree::Repo,
     refs: &[(String, String)],
@@ -649,9 +659,7 @@ fn generate_missing_deltas(
         .collect::<HashSet<_>>();
     let mut generated_commits = HashSet::new();
     let mut failed_deltas = HashSet::new();
-    let params = glib::VariantDict::new(None);
-    params.insert("min-fallback-size", 1u32);
-    let params = params.end();
+    let params = delta_params();
 
     for (ref_name, commit) in refs {
         let Some(app_id) = delta_app_id(ref_name) else {
@@ -1264,14 +1272,13 @@ impl ApiClient {
             options.insert("gpg-verify-summary", false);
             scratch.pull_with_options(&source, &options.end(), None, gio::Cancellable::NONE)?;
 
-            let params = glib::VariantDict::new(None);
-            params.insert("min-fallback-size", 1u32);
+            let params = delta_params();
             scratch.static_delta_generate(
                 libostree::StaticDeltaGenerateOpt::Major,
                 Some(&base),
                 &commit,
                 None,
-                Some(&params.end()),
+                Some(&params),
                 gio::Cancellable::NONE,
             )?;
 
