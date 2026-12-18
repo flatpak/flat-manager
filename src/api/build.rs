@@ -366,9 +366,7 @@ pub struct DeltaBasesResponse {
 fn delta_bases_for_refs(repoconfig: &RepoConfig, refs: Vec<String>) -> HashMap<String, String> {
     let repo_path = repoconfig.get_abs_repo_path();
     refs.into_iter()
-        .filter(|ref_name| {
-            ref_name.starts_with("app/") && repoconfig.get_delta_depth_for_ref(ref_name) >= 2
-        })
+        .filter(|ref_name| repoconfig.get_delta_depth_for_ref(ref_name) >= 2)
         .filter_map(|ref_name| {
             let commit = ostree::parse_ref(&repo_path, &ref_name).ok()?;
             let delta_path = ostree::Delta::new(None, &commit)
@@ -1070,7 +1068,7 @@ mod tests {
     }
 
     #[test]
-    fn offers_published_scratch_delta_for_deep_app_refs() {
+    fn offers_published_scratch_delta_for_deep_refs() {
         let dir = tempfile::tempdir().unwrap();
         let (repo, tree) = (dir.path().join("repo"), dir.path().join("tree"));
         let ostree = |args: &[&str]| {
@@ -1086,12 +1084,13 @@ mod tests {
         fs::create_dir_all(&tree).unwrap();
         let tree_arg = format!("--tree=dir={}", tree.display());
         let deep = "app/org.test.Deep/x86_64/stable";
-        let mut deep_commit = String::new();
+        let deep_runtime = "runtime/org.test.Deep/x86_64/stable";
+        let mut commits = HashMap::new();
         for ref_name in [
             deep,
             "app/org.test.Shallow/x86_64/stable",
             "app/org.test.NoDelta/x86_64/stable",
-            "runtime/org.test.Deep/x86_64/stable",
+            deep_runtime,
         ] {
             fs::write(tree.join("file"), ref_name).unwrap();
             let commit = ostree(&["commit", "-b", ref_name, &tree_arg]);
@@ -1103,9 +1102,7 @@ mod tests {
                     &format!("--to={commit}"),
                 ]);
             }
-            if ref_name == deep {
-                deep_commit = commit;
-            }
+            commits.insert(ref_name, commit);
         }
         let repoconfig: RepoConfig = serde_json::from_value(serde_json::json!({
             "path": repo,
@@ -1124,12 +1121,15 @@ mod tests {
                 "app/org.test.Shallow/x86_64/stable",
                 "app/org.test.NoDelta/x86_64/stable",
                 "app/org.test.Missing/x86_64/stable",
-                "runtime/org.test.Deep/x86_64/stable",
+                deep_runtime,
             ]
             .map(String::from)
             .to_vec(),
         );
 
-        assert_eq!(bases, HashMap::from([(deep.to_string(), deep_commit)]));
+        assert_eq!(
+            bases,
+            HashMap::from([deep, deep_runtime].map(|r| (r.to_string(), commits[r].clone())))
+        );
     }
 }

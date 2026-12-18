@@ -1300,8 +1300,7 @@ impl ApiClient {
         let commits: HashMap<&str, &str> = refs
             .iter()
             .filter(|(ref_name, _)| {
-                ref_name.starts_with("app/")
-                    && delta_app_id(ref_name).is_some_and(|id| !should_skip_delta(id, ignore_delta))
+                delta_app_id(ref_name).is_some_and(|id| !should_skip_delta(id, ignore_delta))
             })
             .map(|(ref_name, commit)| (ref_name.as_str(), commit.as_str()))
             .collect();
