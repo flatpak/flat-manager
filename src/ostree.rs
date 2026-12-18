@@ -4,7 +4,7 @@ use libostree::gio::prelude::*;
 use libostree::glib::translate::{from_glib, IntoGlib};
 use libostree::{gio, glib, ObjectName, ObjectType};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -81,16 +81,12 @@ fn push_varint(buf: &mut Vec<u8>, mut n: u64) {
     buf.push(n as u8);
 }
 
-fn delta_key(delta: &Delta, leaf: &str) -> Result<String, OstreeError> {
-    let name = delta.to_name()?;
-    Ok(format!("deltas/{}/{}/{leaf}", &name[..2], &name[2..]))
-}
-
-fn build_part(
+fn write_part(
     repo: &libostree::Repo,
     objects: &[ObjectName],
+    path: &Path,
     swap_endian: bool,
-) -> Result<(glib::Variant, glib::Variant), OstreeError> {
+) -> Result<glib::Variant, OstreeError> {
     let (mut modes, mut xattrs) = (Vec::new(), Vec::new());
     let (mut payload, mut ops, mut names) = (Vec::new(), Vec::new(), Vec::new());
     for object in objects {
@@ -140,13 +136,34 @@ fn build_part(
         glib::Variant::array_from_fixed_array(&payload),
         glib::Variant::array_from_fixed_array(&ops),
     ]);
-    let part = glib::Variant::tuple_from_iter([
-        0u8.to_variant(),
-        glib::Variant::array_from_fixed_array(content.data()),
-    ]);
+    let mut xz = std::process::Command::new("xz")
+        .arg("--stdout")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| OstreeError::ExecFailed("xz".to_string(), e.to_string()))?;
+    let mut stdin = xz.stdin.take().unwrap();
+    let data = content.data();
+    let (written, output) = std::thread::scope(|s| {
+        let writer = s.spawn(move || stdin.write_all(data));
+        let output = xz.wait_with_output();
+        (writer.join().unwrap(), output)
+    });
+    let output = output.map_err(|e| OstreeError::ExecFailed("xz".to_string(), e.to_string()))?;
+    written.map_err(internal_error)?;
+    if !output.status.success() {
+        return Err(OstreeError::CommandFailed(
+            "xz".to_string(),
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    let mut part = vec![b'x'];
+    part.extend_from_slice(&output.stdout);
+    fs::write(path, &part).map_err(internal_error)?;
 
     let mut checksum = glib::Checksum::new(glib::ChecksumType::Sha256).unwrap();
-    checksum.update(part.data());
+    checksum.update(&part);
     let size = |n: usize| {
         if swap_endian {
             (n as u64).swap_bytes()
@@ -154,14 +171,13 @@ fn build_part(
             n as u64
         }
     };
-    let header = glib::Variant::tuple_from_iter([
+    Ok(glib::Variant::tuple_from_iter([
         0u32.to_variant(),
         glib::Variant::array_from_fixed_array(&checksum.digest()),
-        size(part.size()).to_variant(),
+        size(part.len()).to_variant(),
         size(payload.len()).to_variant(),
         glib::Variant::array_from_fixed_array(&names),
-    ]);
-    Ok((header, part))
+    ]))
 }
 
 pub fn rekey_delta(
@@ -176,6 +192,10 @@ pub fn rekey_delta(
         return Ok(());
     };
 
+    let commitmeta_key = |delta: &Delta| -> Result<String, OstreeError> {
+        let name = delta.to_name()?;
+        Ok(format!("deltas/{}/{}/commitmeta", &name[..2], &name[2..]))
+    };
     let repo = open_repo(dst_repo)?;
     let commit = repo
         .load_variant(ObjectType::Commit, to)
@@ -203,29 +223,21 @@ pub fn rekey_delta(
             b'B'
         });
 
-    metadata.remove(&delta_key(delta, "commitmeta")?);
+    metadata.remove(&commitmeta_key(delta)?);
     if let Some(detached) = repo
         .read_commit_detached_metadata(to, gio::Cancellable::NONE)
         .map_err(internal_error)?
     {
-        metadata.insert_value(&delta_key(&dst_delta, "commitmeta")?, &detached);
+        metadata.insert_value(&commitmeta_key(&dst_delta)?, &detached);
     }
 
     let tmp = tempfile::TempDir::new_in(dst_repo.join("tmp")).map_err(internal_error)?;
     let staged_path = tmp.path().join("delta");
     let mut headers: Vec<glib::Variant> = superblock.child_value(6).iter().collect();
-    link_parts(&src_path, &staged_path, &metadata, delta, headers.len())?;
-    for i in 0..headers.len() {
-        let key = delta_key(delta, &i.to_string())?;
-        if let Some(part) = metadata.lookup_value(&key, None) {
-            metadata.remove(&key);
-            metadata.insert_value(&delta_key(&dst_delta, &i.to_string())?, &part);
-        }
-    }
+    link_parts(&src_path, &staged_path, headers.len())?;
     if !missing.is_empty() {
-        let (header, part) = build_part(&repo, &missing, swap_endian)?;
-        metadata.insert_value(&delta_key(&dst_delta, &headers.len().to_string())?, &part);
-        headers.push(header);
+        let part_path = staged_path.join(headers.len().to_string());
+        headers.push(write_part(&repo, &missing, &part_path, swap_endian)?);
     }
 
     let superblock = glib::Variant::tuple_from_iter([
@@ -248,18 +260,9 @@ pub fn rekey_delta(
     fs::rename(&staged_path, &dst_path).map_err(internal_error)
 }
 
-fn link_parts(
-    src_path: &Path,
-    dst_path: &Path,
-    metadata: &glib::VariantDict,
-    delta: &Delta,
-    n_parts: usize,
-) -> Result<(), OstreeError> {
+fn link_parts(src_path: &Path, dst_path: &Path, n_parts: usize) -> Result<(), OstreeError> {
     fs::create_dir(dst_path).map_err(internal_error)?;
     for i in 0..n_parts {
-        if metadata.contains(&delta_key(delta, &i.to_string())?) {
-            continue;
-        }
         fs::hard_link(src_path.join(i.to_string()), dst_path.join(i.to_string()))
             .map_err(internal_error)?;
     }
@@ -277,8 +280,6 @@ pub fn validate_delta(repo_path: &Path, delta: &Delta) -> Result<(), OstreeError
     link_parts(
         &delta_path,
         &offline_path,
-        &glib::VariantDict::new(Some(&superblock.child_value(0))),
-        delta,
         superblock.child_value(6).n_children(),
     )?;
     let no_fallbacks = glib::Variant::array_from_iter_with_type(
@@ -462,7 +463,8 @@ mod tests {
         ostree(&src, &["summary", "-u"]);
 
         assert!(ostree(&src, &["static-delta", "list"]).contains(new));
-        assert!(!new_delta_path.join("1").exists());
+        assert!(ostree(&src, &["static-delta", "show", new])
+            .contains(&format!("From <scratch>\nTo: {new}\n")));
         ostree(&dst, &["init", "--mode=bare-user-only"]);
         ostree(
             &dst,
@@ -474,10 +476,11 @@ mod tests {
                 &format!("file://{}", src.display()),
             ],
         );
-        ostree(
+        let pull = ostree(
             &dst,
             &["pull", "--require-static-deltas", "origin", ref_name],
         );
+        assert!(pull.contains("2 delta parts"), "{pull}");
         ostree(&dst, &["fsck"]);
         assert_eq!(
             ostree(&dst, &["rev-parse", &format!("origin:{ref_name}")]).trim(),
@@ -542,12 +545,12 @@ mod tests {
 
         rekey_delta(&src, &src, &Delta::new(Some(&base), &old), &new).unwrap();
 
-        let delta_path = Delta::new(Some(&base), &new).delta_path(&src).unwrap();
-        let superblock = load_superblock(&delta_path).unwrap().unwrap();
+        let superblock = load_superblock(&Delta::new(Some(&base), &new).delta_path(&src).unwrap())
+            .unwrap()
+            .unwrap();
         let headers = superblock.child_value(6);
         assert_eq!(headers.n_children(), 2);
         assert!(headers.child_value(1).child_value(3).get::<u64>().unwrap() < 1_000_000);
-        assert!(!delta_path.join("1").exists());
 
         ostree(&src, &["summary", "-u"]);
         ostree(&dst, &["init", "--mode=bare-user-only"]);
@@ -570,10 +573,11 @@ mod tests {
                 &format!("{ref_name}@{base}"),
             ],
         );
-        ostree(
+        let pull = ostree(
             &dst,
             &["pull", "--require-static-deltas", "origin", ref_name],
         );
+        assert!(pull.contains("2 delta parts"), "{pull}");
         ostree(&dst, &["fsck"]);
         assert_eq!(
             ostree(&dst, &["rev-parse", &format!("origin:{ref_name}")]).trim(),

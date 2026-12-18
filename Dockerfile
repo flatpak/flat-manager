@@ -13,7 +13,7 @@ RUN cd flat-manager-hooks && /root/.cargo/bin/cargo build --release
 
 FROM ubuntu:24.04
 
-RUN apt-get update && apt-get install -y flatpak ostree libpq5 ca-certificates && \
+RUN apt-get update && apt-get install -y flatpak ostree xz-utils libpq5 ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
 RUN ln -s /usr/bin/gpg /usr/bin/gpg2
