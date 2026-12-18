@@ -380,6 +380,17 @@ fn delta_bases_for_refs(repoconfig: &RepoConfig, refs: Vec<String>) -> HashMap<S
         .collect()
 }
 
+fn refs_matching_token(req: &HttpRequest, refs: Vec<String>) -> Vec<String> {
+    refs.into_iter()
+        .filter(|ref_name| {
+            ref_name
+                .split('/')
+                .nth(1)
+                .is_some_and(|id| req.has_token_prefix(id).is_ok())
+        })
+        .collect()
+}
+
 pub async fn delta_bases(
     args: Json<DeltaBasesArgs>,
     params: Path<BuildPathParams>,
@@ -390,7 +401,7 @@ pub async fn delta_bases(
     let build = lookup_authorized_build(&req, db.get_ref(), params.id, ClaimsScope::Upload).await?;
     let repoconfig = config.get_repoconfig(&build.repo)?.clone();
     let repo_url = repoconfig.get_base_url(&config);
-    let refs = args.into_inner().refs;
+    let refs = refs_matching_token(&req, args.into_inner().refs);
     let bases = web::block(move || delta_bases_for_refs(&repoconfig, refs))
         .await
         .map_err(|err| ApiError::InternalServerError(err.to_string()))?;
@@ -1130,6 +1141,30 @@ mod tests {
         assert_eq!(
             bases,
             HashMap::from([deep, deep_runtime].map(|r| (r.to_string(), commits[r].clone())))
+        );
+    }
+
+    #[test]
+    fn delta_bases_only_for_refs_matching_token_prefix() {
+        let req = request_with_prefixes(&["org.test.App"]);
+        let refs = refs_matching_token(
+            &req,
+            [
+                "app/org.test.App/x86_64/stable",
+                "runtime/org.test.App.Debug/x86_64/stable",
+                "app/org.test.AppSuffix/x86_64/stable",
+                "runtime/org.other.App/x86_64/stable",
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+
+        assert_eq!(
+            refs,
+            [
+                "app/org.test.App/x86_64/stable",
+                "runtime/org.test.App.Debug/x86_64/stable",
+            ]
         );
     }
 }
